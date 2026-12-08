@@ -1,101 +1,264 @@
 import os
 import sys
 
+_CAP_CACHE = {}
 
-def cap_dp(items, W, tot_v):
+
+def cap_solve(items, W, ub):
     # Packed SWAR DP over capacities: field c holds the best value with
-    # total weight <= c. Field width leaves a guard bit for the max trick.
-    F = tot_v.bit_length() + 1
-    if F < 8:
-        F = 8
+    # total weight <= c. Field width comes from a proven upper bound on
+    # the optimum, leaving one guard bit for the parallel max. Items
+    # heavier than W/2 can appear at most once in any solution, so they
+    # are combined against the finished table instead of taking passes.
+    F = ub.bit_length() + 1
+    if F < 2:
+        F = 2
     fields = W + 1
-    full = (1 << F) - 1
-    ones = ((1 << (F * fields)) - 1) // full
-    high = ones << (F - 1)
-    mask_all = (1 << (F * fields)) - 1
+    key = (F, fields)
+    ent = _CAP_CACHE.get(key)
+    if ent is None:
+        full = (1 << F) - 1
+        ones = ((1 << (F * fields)) - 1) // full
+        ent = (full, ones, ones << (F - 1), ones * full)
+        if len(_CAP_CACHE) < 512:
+            _CAP_CACHE[key] = ent
+    full, ones, high, mask_all = ent
+    gs = F - 1
     dp = 0
+    big = []
     for w, v in items:
+        if w + w > W:
+            big.append((w, v))
+            continue
         cand = ((dp + v * ones) << (w * F)) & mask_all
-        t = (dp | high) - cand
-        m = ((t & high) >> (F - 1)) * full
-        dp = (dp & m) | (cand & ~m)
-    return (dp >> (W * F)) & full
+        ge = ((dp | high) - cand) & high
+        m = ge - (ge >> gs)
+        dp = cand ^ ((dp ^ cand) & m)
+    ans = (dp >> (W * F)) & full
+    for w, v in big:
+        cand = v + ((dp >> ((W - w) * F)) & full)
+        if cand > ans:
+            ans = cand
+    return ans
 
 
-def val_dp(items, W, tot_v, tot_w):
-    # Packed SWAR DP over values: field x holds the least weight that
-    # achieves value x (INF when unreachable). Answer is the largest x
-    # whose weight fits in W.
-    F = tot_w.bit_length() + 3
-    if F < 8:
-        F = 8
-    fields = tot_v + 1
-    full = (1 << F) - 1
-    ones = ((1 << (F * fields)) - 1) // full
-    high = ones << (F - 1)
-    mask_all = (1 << (F * fields)) - 1
-    inf = 1 << (F - 2)
-    inf_ones = inf * ones
-    dp = inf_ones - inf
-    low_cache = {}
-    for w, v in items:
-        cand = ((dp + w * ones) << (v * F)) & mask_all
-        low = low_cache.get(v)
-        if low is None:
-            low = inf_ones & ((1 << (v * F)) - 1)
-            low_cache[v] = low
-        cand |= low
-        t = (dp | high) - cand
-        m = ((t & high) >> (F - 1)) * full
-        dp = (cand & m) | (dp & ~m)
-    raw = dp.to_bytes((fields * F + 7) // 8, "little")
-    out = 0
-    for x in range(tot_v, -1, -1):
-        bit = x * F
-        chunk = int.from_bytes(raw[bit // 8:bit // 8 + 16], "little")
-        if ((chunk >> (bit % 8)) & full) <= W:
-            out = x
+def frac_ub(items, W):
+    # Fractional-knapsack upper bound on the optimum. Density order uses
+    # a 64-bit scaled key; the ordering error is below 2^-64 in density,
+    # worth far less than the ceiling slack added on the split item, so
+    # the bound never undershoots the true optimum.
+    keyed = [(((v << 64) // w), w, v) for w, v in items]
+    keyed.sort(reverse=True)
+    ub = 0
+    rem = W
+    for _, w, v in keyed:
+        if w <= rem:
+            ub += v
+            rem -= w
+        else:
+            ub += (rem * v + w - 1) // w
             break
+    return ub
+
+
+def trim_by(by, W):
+    # Per weight, at most W//w copies can ever be taken; keep the most
+    # valuable ones. Preserves the optimum of the capacity DP.
+    out = []
+    for w, lst in by.items():
+        k = W // w
+        if len(lst) > k:
+            lst.sort(reverse=True)
+            del lst[k:]
+        out.extend((w, v) for v in lst)
     return out
 
 
-def mitm(items, W):
-    # Subsets packed into single ints (weight << vbits | value) so the
-    # enumeration and sort run on plain ints; both halves are pruned to
-    # their Pareto frontier and combined with a two-pointer sweep.
+def choose(n, W, tot_v):
+    cap_bits = (W + 1) * (tot_v.bit_length() + 1)
+    val_bits = (tot_v + 1) * ((W + 1).bit_length() + 2)
+    best = None
+    choice = -1
+    if cap_bits <= 96000000:
+        best = n * (cap_bits // 30 + 1) * 12
+        choice = 0
+    if val_bits <= 96000000:
+        c = n * (val_bits // 30 + 1) * 7
+        if best is None or c < best:
+            best = c
+            choice = 1
+    if n <= 34:
+        c = (1 << ((n + 1) // 2)) * 160
+        if best is None or c < best:
+            best = c
+            choice = 2
+    return choice, cap_bits
+
+
+def solve_case(ws, vs, W, all_usable):
+    if len(ws) <= 64:
+        items = []
+        tot_w = 0
+        tot_v = 0
+        if all_usable:
+            for w, v in zip(ws, vs):
+                if v > 0:
+                    items.append((w, v))
+                    tot_w += w
+                    tot_v += v
+        else:
+            for w, v in zip(ws, vs):
+                if w <= W and v > 0:
+                    items.append((w, v))
+                    tot_w += w
+                    tot_v += v
+        if not items or tot_w <= W:
+            return tot_v
+        choice, cap_bits = choose(len(items), W, tot_v)
+        if choice == 2:
+            return mitm_solve(items, W, tot_v)
+        if choice == 1:
+            return val_solve(items, W, tot_v)
+        if choice == 0:
+            ub = frac_ub(items, W) if cap_bits > 8192 else tot_v
+            return cap_solve(items, W, ub)
+        return pareto_solve(items, W)
+    by = {}
+    tot_w = 0
     tot_v = 0
-    for _, v in items:
-        tot_v += v
+    n = 0
+    if all_usable:
+        for w, v in zip(ws, vs):
+            if v > 0:
+                try:
+                    by[w].append(v)
+                except KeyError:
+                    by[w] = [v]
+                tot_w += w
+                tot_v += v
+                n += 1
+    else:
+        for w, v in zip(ws, vs):
+            if w <= W and v > 0:
+                try:
+                    by[w].append(v)
+                except KeyError:
+                    by[w] = [v]
+                tot_w += w
+                tot_v += v
+                n += 1
+    if n == 0 or tot_w <= W:
+        return tot_v
+    choice, cap_bits = choose(n, W, tot_v)
+    if choice == 0:
+        items = trim_by(by, W)
+        ub = frac_ub(items, W) if cap_bits > 8192 else tot_v
+        return cap_solve(items, W, ub)
+    items = [(w, v) for w, lst in by.items() for v in lst]
+    if choice == 2:
+        return mitm_solve(items, W, tot_v)
+    if choice == 1:
+        return val_solve(items, W, tot_v)
+    return pareto_solve(items, W)
+
+
+def val_solve(items, W, tot_v):
+    # Packed SWAR DP over values: field x holds the least weight that
+    # achieves value x (INF when unreachable). Fields grow with the
+    # running value sum, items taken in ascending value order, and the
+    # answer is read off with one parallel compare.
+    F = W.bit_length() + 2
+    if F < 4:
+        F = 4
+    full = (1 << F) - 1
+    inf = 1 << (F - 2)
+    gs = F - 1
+    pairs = [(v, w) for w, v in items]
+    pairs.sort()
+    ones = 1
+    high = 1 << gs
+    mask_all = full
+    dp = 0
+    S = 0
+    ov_cache = {}
+    i = 0
+    npairs = len(pairs)
+    while i < npairs:
+        v = pairs[i][0]
+        j = i + 1
+        while j < npairs and pairs[j][0] == v:
+            j += 1
+        grow = v * (j - i)
+        ov = ov_cache.get(grow)
+        if ov is None:
+            ov = ((1 << (F * grow)) - 1) // full
+            ov_cache[grow] = ov
+        sh = F * (S + 1)
+        ones += ov << sh
+        dp |= (inf * ov) << sh
+        S += grow
+        high = ones << gs
+        mask_all = ones * full
+        lowv = ov_cache.get(v)
+        if lowv is None:
+            lowv = ((1 << (F * v)) - 1) // full
+            ov_cache[v] = lowv
+        low = inf * lowv
+        vF = v * F
+        for k in range(i, j):
+            w = pairs[k][1]
+            cand = ((dp + w * ones) << vF) & mask_all
+            cand |= low
+            ge = ((dp | high) - cand) & high
+            m = ge - (ge >> gs)
+            dp = dp ^ ((dp ^ cand) & m)
+        i = j
+    u = ((W * ones) | high) - dp
+    bits = (u & high) >> gs
+    return (bits.bit_length() - 1) // F
+
+
+def mitm_solve(items, W, tot_v):
+    # Meet in the middle: subset sums packed as single ints
+    # (weight << vbits | value), each half kept on its Pareto frontier
+    # after every item, combined with a two-pointer sweep.
     vb = tot_v.bit_length()
     vmask = (1 << vb) - 1
+    limit = (W << vb) | vmask
 
     def frontier(part):
+        part = sorted(part)
         subs = [0]
-        limit = (W << vb) | vmask
         for w, v in part:
             add = (w << vb) | v
             subs += [t for s in subs if (t := s + add) <= limit]
-        subs.sort()
-        ws = []
-        vs = []
-        best = -1
-        for s in subs:
-            y = s & vmask
-            if y > best:
-                ws.append(s >> vb)
-                vs.append(y)
-                best = y
+            subs.sort()
+            out = []
+            best = -1
+            ap = out.append
+            vm = vmask
+            for s in subs:
+                y = s & vm
+                if y > best:
+                    if out and (out[-1] >> vb) == (s >> vb):
+                        out[-1] = s
+                    else:
+                        ap(s)
+                    best = y
+            subs = out
+        ws = [s >> vb for s in subs]
+        vs = [s & vmask for s in subs]
         return ws, vs
 
-    half = len(items) // 2
-    aw, av = frontier(items[:half])
-    bw, bv = frontier(items[half:])
+    h = len(items) // 2
+    aw, av = frontier(items[:h])
+    bw, bv = frontier(items[h:])
     ans = 0
     i = 0
     la = len(aw)
     for j in range(len(bw) - 1, -1, -1):
-        limit = W - bw[j]
-        while i < la and aw[i] <= limit:
+        lim = W - bw[j]
+        while i < la and aw[i] <= lim:
             i += 1
         tot = bv[j] + av[i - 1]
         if tot > ans:
@@ -103,9 +266,9 @@ def mitm(items, W):
     return ans
 
 
-def pareto_dp(items, W):
-    # Sparse exact DP: keep only nondominated (weight, value) pairs.
-    # Fallback for shapes where neither dense DP fits in memory.
+def pareto_solve(items, W):
+    # Sparse exact DP over nondominated (weight, value) pairs; the
+    # fallback for shapes where neither dense DP fits the bit budget.
     ws = [0]
     vs = [0]
     for w, v in items:
@@ -135,44 +298,6 @@ def pareto_dp(items, W):
     return vs[-1]
 
 
-def solve_case(items, W, tot_w, tot_v):
-    if tot_w <= W:
-        return tot_v
-    n = len(items)
-    cap_cost = n * (W + 1) * (tot_v.bit_length() + 1)
-    val_cost = n * (tot_v + 1) * (tot_w.bit_length() + 3)
-    mitm_cost = (1 << ((n + 1) // 2)) * 512 if n <= 34 else None
-    opts = []
-    if W <= 3000000:
-        opts.append((cap_cost, 0))
-    if tot_v <= 3000000:
-        opts.append((val_cost, 1))
-    if mitm_cost is not None:
-        opts.append((mitm_cost, 2))
-    if not opts:
-        return pareto_dp(items, W)
-    choice = min(opts)[1]
-    if choice == 2:
-        return mitm(items, W)
-    if choice == 0:
-        # Per weight, at most W//w copies can ever be taken; keep the
-        # most valuable ones.
-        if n > 64:
-            by_w = {}
-            for w, v in items:
-                by_w.setdefault(w, []).append(v)
-            trimmed = []
-            for w, vs in by_w.items():
-                k = W // w
-                if len(vs) > k:
-                    vs.sort(reverse=True)
-                    vs = vs[:k]
-                trimmed.extend((w, v) for v in vs)
-            items = trimmed
-        return cap_dp(items, W, tot_v)
-    return val_dp(items, W, tot_v, tot_w)
-
-
 def main():
     src = "/input"
     dst = "/output"
@@ -186,19 +311,25 @@ def main():
     t = nums[0] if nums else 0
     i = 1
     out = []
+    ap = out.append
     for _ in range(t):
         n = nums[i]
         W = nums[i + 1]
         i += 2
-        seg = nums[i:i + 2 * n]
+        if n == 0 or W == 0:
+            i += 2 * n
+            ap("0")
+            continue
+        ws = nums[i:i + 2 * n:2]
+        vs = nums[i + 1:i + 2 * n:2]
         i += 2 * n
-        items = [(w, v) for w, v in zip(seg[0::2], seg[1::2]) if w <= W and v > 0]
-        tot_w = 0
-        tot_v = 0
-        for w, v in items:
-            tot_w += w
-            tot_v += v
-        out.append(str(solve_case(items, W, tot_w, tot_v)))
+        if max(ws) <= W:
+            if sum(ws) <= W:
+                ap(str(sum(vs)))
+                continue
+            ap(str(solve_case(ws, vs, W, True)))
+        else:
+            ap(str(solve_case(ws, vs, W, False)))
     os.makedirs(dst, exist_ok=True)
     stem = name.rsplit(".", 1)[0]
     with open(os.path.join(dst, stem + ".out"), "wb") as fh:
